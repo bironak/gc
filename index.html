@@ -177,6 +177,7 @@ function load() {
     if (!s || !s.chats) return null;
     delete s.chats.all; delete s.unread.all;
     if (!s.sel || s.sel === 'all') s.sel = null;
+    Object.keys(s.chats).forEach(k => { s.chats[k] = s.chats[k].filter(m => !m.pending); });
     return s;
   } catch (e) { return null; }
 }
@@ -185,16 +186,19 @@ function wipe() { try { sessionStorage.removeItem(KEY); } catch (e) {} }
 // Talks to the Google Apps Script backend (Code.gs) from GitHub Pages
 const APP_URL = 'https://script.google.com/macros/s/AKfycbz2-xQNGgzDkZ1CnJdfMRd7X4Oj-jWB073ADiCPT1uR6Y1tvsPQs50w_RQWPAhWWgBmLw/exec';
 async function call(fn, ...args) {
-  let res, data;
+  const ctl = new AbortController();
+  const tm = setTimeout(() => ctl.abort(), fn === 'putChunk' || fn === 'getChunk' ? 90000 : 30000);
+  let data;
   try {
     // text/plain keeps this a "simple" request, so the browser sends no CORS preflight
-    res = await fetch(APP_URL, {
-      method: 'POST', redirect: 'follow',
+    const res = await fetch(APP_URL, {
+      method: 'POST', redirect: 'follow', signal: ctl.signal,
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: JSON.stringify({ fn: fn, args: args })
     });
     data = await res.json();
   } catch (e) { throw new Error('Cannot reach the server. Check your internet or the Apps Script deployment.'); }
+  finally { clearTimeout(tm); }
   if (data.error) throw new Error(data.error);
   return data.ok;
 }
@@ -248,7 +252,7 @@ async function join(state, extra) {
     $('meName').textContent = S.name;
     $('roomLabel').textContent = 'Room: ' + S.code;
     $('joinErr').textContent = '';
-    renderAll(); poll();
+    renderAll(); poll(true);
   } catch (e) { $('joinErr').textContent = clean(e); }
   $('enter').disabled = false;
 }
@@ -315,6 +319,8 @@ function renderList() {
   $('count').textContent = users.length
     ? (users.length + 1) + ' people in this room'
     : 'Waiting for others to join. Share the room code.';
+  const n = Object.values(S.unread).reduce((a, b) => a + b, 0);
+  document.title = (n ? '(' + n + ') ' : '') + 'Hidden Bonding';
 }
 
 function openChat(key) {
@@ -424,7 +430,7 @@ function renderChat() {
       } else if (part) d.append(part);
     });
     s.textContent = new Date(m.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-      + (m.me ? (m.read ? ' ✓✓' : ' ✓') : '');
+      + (m.me ? (m.pending ? ' …' : m.read ? ' ✓✓' : ' ✓') : '');
     d.append(s); log.append(d);
   });
   log.scrollTop = log.scrollHeight;
@@ -433,15 +439,19 @@ function renderChat() {
 function renderAll() { renderList(); renderHead(); renderChat(); }
 
 /* ---------- syncing ---------- */
-async function poll() {
+let gen = 0, fails = 0, lastKick = 0;
+// kick = true asks for an answer at once; otherwise the server may hold the request a few seconds until news arrives
+async function poll(kick) {
   clearTimeout(timer);
   const me = S;
   if (!me) return;
+  const g = ++gen;
   try {
-    const r = await call('sync', me.code, me.id, me.last, Date.now() - typedAt < 2500, targetId() || '');
-    if (S !== me) return;
+    const r = await call('sync', me.code, me.id, me.last, Date.now() - typedAt < 2500, targetId() || '', kick === true ? 0 : 1);
+    if (S !== me || g !== gen) return;
+    fails = 0;
     if (r.replaced) {
-      S = null; users = []; groups = []; wipe();
+      S = null; users = []; groups = []; wipe(); document.title = 'Hidden Bonding';
       $('chat').hidden = true; $('join').hidden = false; $('send').disabled = true;
       $('joinErr').textContent = 'You joined this chat again from another tab or device.';
     }
@@ -461,20 +471,22 @@ async function poll() {
       });
       // Update the ✓✓ marks
       Object.keys(S.chats).forEach(key => S.chats[key].forEach(m => {
-        if (m.me && !m.read && isRead(key, m)) { m.read = true; dirty = true; if (key === S.sel) chatChanged = true; }
+        if (m.me && m.n && !m.read && isRead(key, m)) { m.read = true; dirty = true; if (key === S.sel) chatChanged = true; }
       }));
       if (S.sel && isVisible(S.sel) && S.unread[S.sel]) { S.unread[S.sel] = 0; dirty = true; }
       if (dirty) save();
       renderList(); renderHead();
       if (chatChanged) renderChat();
+      $('err').textContent = '';
     }
-    $('err').textContent = '';
   } catch (e) {
-    if (S === me) { $('err').textContent = clean(e); $('roomLabel').textContent = 'Reconnecting…'; }
+    if (S !== me || g !== gen) return;
+    fails++;
+    $('err').textContent = clean(e); $('roomLabel').textContent = 'Reconnecting…';
   }
-  if (S === me) {
-    if (!$('err').textContent) $('roomLabel').textContent = 'Room: ' + S.code;
-    clearTimeout(timer); timer = setTimeout(poll, document.hidden ? 8000 : 2000);
+  if (S === me && g === gen) {
+    if (!fails) $('roomLabel').textContent = 'Room: ' + S.code;
+    timer = setTimeout(poll, fails ? Math.min(5000, 1000 * fails) : (document.hidden ? 3000 : 100));
   }
 }
 
@@ -484,16 +496,26 @@ async function sendTo(key, to, text, file) {
   save();
 }
 
+// The message shows at once with "…" and turns into ✓ when the server has it
 async function send() {
-  const text = $('text').value.trim(), to = targetId(), key = S.sel;
-  if (!text || !to || sending) return;
-  sending = true; $('send').disabled = true;
+  const me = S, text = $('text').value.trim(), to = targetId(), key = S.sel;
+  if (!text || !to) return;
+  const msg = { n: 0, text: text, t: Date.now(), me: true, pending: true };
+  (S.chats[key] = S.chats[key] || []).push(msg);
+  $('text').value = ''; $('text').style.height = '';
+  listSig = ''; renderList(); renderChat();
   try {
-    await sendTo(key, to, text);
-    $('text').value = ''; $('text').style.height = '';
-    listSig = ''; renderList(); renderChat();
-  } catch (e) { $('err').textContent = 'Not sent. ' + clean(e); }
-  sending = false; renderHead();
+    const m = await call('send', me.code, me.id, to, text, null);
+    msg.n = m.n; msg.t = m.t; delete msg.pending;
+    if (S === me) save();
+  } catch (e) {
+    if (S !== me) return;
+    S.chats[key] = S.chats[key].filter(x => x !== msg);
+    if (!$('text').value) $('text').value = text;
+    $('err').textContent = 'Not sent. ' + clean(e);
+  }
+  if (S !== me) return;
+  listSig = ''; renderList(); if (key === S.sel) renderChat();
 }
 
 /* ---------- attachments ---------- */
@@ -611,6 +633,8 @@ callButton('voice', true);
 
 $('text').oninput = e => {
   typedAt = Date.now();
+  // Tell the others you are typing right away
+  if (S && Date.now() - lastKick > 2500) { lastKick = Date.now(); poll(true); }
   e.target.style.height = 'auto';
   e.target.style.height = e.target.scrollHeight + 2 + 'px';
 };
@@ -647,7 +671,7 @@ $('gCreate').onclick = async () => {
     const gid = await call('createGroup', S.code, S.id, name, ids);
     S.names['g:' + gid] = name;
     $('modal').hidden = true;
-    await poll();
+    await poll(true);
     openChat('g:' + gid);
   } catch (e) { $('gErr').textContent = clean(e); }
   $('gCreate').disabled = false;
@@ -666,7 +690,7 @@ $('exitGroup').onclick = async () => {
   catch (e) { $('err').textContent = clean(e); return; }
   delete S.chats[key]; delete S.unread[key]; delete S.names[key];
   S.sel = null; opened = false; $('chat').classList.remove('open'); save();
-  listSig = ''; poll();
+  listSig = ''; poll(true);
 };
 
 $('copy').onclick = () => navigator.clipboard.writeText(S.code)
@@ -678,9 +702,12 @@ $('exit').onclick = async () => {
   try { await call('leave', me.code, me.id); } catch (e) {}
   $('chat').hidden = true; $('join').hidden = false;
   $('log').textContent = ''; $('people').textContent = ''; users = []; groups = []; $('send').disabled = true;
-  $('copy').textContent = 'Copy code';
+  $('copy').textContent = 'Copy code'; document.title = 'Hidden Bonding';
 };
-document.addEventListener('visibilitychange', () => { if (!document.hidden && S) poll(); });
+// Catch up at once when you come back to the tab or the connection returns
+document.addEventListener('visibilitychange', () => { if (!document.hidden && S) poll(true); });
+window.addEventListener('focus', () => { if (S) poll(true); });
+window.addEventListener('online', () => { if (S) poll(true); });
 
 const old = load();
 if (old) join(old);
