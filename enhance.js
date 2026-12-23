@@ -587,6 +587,7 @@ function wallChoices(box) {
     store('hb_pubdirect', pubOK() ? '0' : '1');
     t.textContent = label();
     keepLinked();
+    window.gameDirectOff?.();
   };
   box.append(t);
 }
