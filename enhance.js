@@ -578,6 +578,18 @@ function wallChoices(box) {
   const reset = el('button', '', '↺ Default theme'); reset.id = 'reset';
   reset.onclick = () => { store('hb_col:' + S.sel, 0); setWall(''); };
   box.append(reset, share);
+  if (isPub()) {
+  const label = () => '📞 Public calls: ' + (pubOK() ? 'ON' : 'OFF');
+  const t = el('button', '', label());
+  t.style.cssText = 'width:100%;height:auto;padding:9px;border-radius:12px';
+  t.onclick = () => {
+    if (!pubOK() && !confirm('People in public rooms may see your IP address. Turn on calls and direct messages?')) return;
+    store('hb_pubdirect', pubOK() ? '0' : '1');
+    t.textContent = label();
+    keepLinked();
+  };
+  box.append(t);
+}
 }
 themeBtn.textContent = '🎨'; themeBtn.title = 'Chat theme'; themeBtn.setAttribute('aria-label', 'Chat theme');
 themeBtn.style.marginTop = ''; q('voice').before(themeBtn);
@@ -642,6 +654,8 @@ let sharingWall = false;
 
 /* ---------- instant delivery: direct link for one-to-one chats, server stays the backup ---------- */
 const INSTANT = true;   // set to false to use only the server
+const pubOK = () => store('hb_pubdirect') === '1';
+const allowed = () => INSTANT && !!S && (!isPub() || pubOK());
 let peer = null, peerFor = '';
 const links = {}, heardFrom = {};
 const loadPeer = () => window.Peer ? Promise.resolve() : new Promise((ok, no) => {
@@ -662,10 +676,14 @@ function listen(c) {
   c.on('error', () => {});
 }
 async function keepLinked() {
-  if (!INSTANT) return;
-  if (!S || isPub()) { if (peer) { peer.destroy(); peer = null; peerFor = ''; } return; }
+  if (!allowed()) {
+    if (talk) hangUp();
+    if (peer) { peer.destroy(); peer = null; peerFor = ''; }
+    Object.keys(links).forEach(k => delete links[k]);
+    return;
+  }
   try { await loadPeer(); } catch (e) { return; }
-  if (!S) return;
+  if (!allowed()) return;
   if (!peer || peer.destroyed || peerFor !== S.id) {
     if (peer) peer.destroy();
     Object.keys(links).forEach(k => delete links[k]);
@@ -686,7 +704,7 @@ setInterval(keepLinked, 3000);
 const fresh = new WeakMap();   // when a server message was first seen here
 const reals = key => (S.chats[key] || []).filter(m => !m.me && !m.sys && !m.live);
 function receiveLive(id, d) {
-  const u = S && !isPub() && users.find(x => x.id === id);
+  const u = S && allowed() && users.find(x => x.id === id);
   if (!u) return;
   if (typeof d === 'string' && d.startsWith('👁|')) return gotSeen(keyName(u.name), +d.slice(d.indexOf('|') + 1));
   if (!plainText(d)) return;
@@ -997,7 +1015,7 @@ function showKind() {
   if (!group && u) {
     const link = links[u.id];
     label += link && link.c.open ? ' · ⚡ direct'
-      : isPub() || !INSTANT ? ' · via server'
+      : !allowed() ? ' · via server'
       : !peer || !peer.open ? ' · via server (link service not reached)'
       : ' · via server (no direct link)';
   }
@@ -1159,7 +1177,7 @@ function ring(mc) {
     e.preventDefault();
     const key = S?.sel, u = key && !isGroupKey(key) && userOf(key), video = id === 'video';
     if (talk || dialing) return;
-    if (!u || !peer?.open) { q('err').textContent = u ? 'Call service not ready. Calls need a private room.' : 'Open a one-to-one chat first.'; return; }
+    if (!u || !peer?.open) { q('err').textContent = !u ? 'Open a one-to-one chat first.' : isPub() && !pubOK() ? 'Turn on public calls in the 🎨 menu first.' : 'Call service not ready. Try again.'; return; }
     dialing = true;
     try {
       const s = await media(video), to = targetId(), direct = links[u.id]?.c.open;
