@@ -2,6 +2,7 @@
 (()=>{
 const TAG='@@G',g$=id=>document.getElementById(id),GAMES={};
 let R,scene,cam,rc,clock,raf,cur=null,P=null,T=0,A=[],Q=[],ro,TH,cid;
+  const directOK=()=>{try{return !!S&&(!isPub()||localStorage.getItem('hb_pubdirect')==='1')}catch(e){return false}};
 
 /* ---------- styles + shell ---------- */
 const st=document.createElement('style');
@@ -38,7 +39,7 @@ const say=t=>{const e=g$('gmsg');e.hidden=!t;e.textContent=t||''};
 const btns=l=>{const h=g$('ghud');h.textContent='';l.filter(Boolean).forEach(([n,f])=>{const b=document.createElement('button');b.className='gb main';b.textContent=n;b.onclick=f;h.append(b)})};
 const pop=(t,c)=>{const e=g$('gpop');e.textContent=t;e.style.color=c||'#fff';e.style.animation='none';void e.offsetWidth;e.style.animation='gp 1.4s ease forwards'};
 const tx=(o,to)=>{if(P&&P.mode=='cpu'&&!to)return Promise.resolve();const s=TAG+JSON.stringify(o);
-  if(dc&&dc.open&&(!to||to==P.to)&&o.t!='inv'&&o.t!='acc'&&o.t!='no'){try{dc.send(s);return Promise.resolve()}catch(e){}}
+    if(directOK()&&dc&&dc.open&&dc.peer==='hb-'+P.to&&(!to||to==P.to)&&o.t!='inv'&&o.t!='acc'&&o.t!='no'){try{dc.send(s);return Promise.resolve()}catch(e){}}
   return call('send',S.code,S.id,to||P.to,s,null).catch(()=>say('⚠ Connection problem'))};
 const look=(t,dir,w,h)=>{const d=Math.max(h,w/cam.aspect)/.75,v=new THREE.Vector3(...dir).normalize().multiplyScalar(d);cam.position.set(t[0]+v.x,t[1]+v.y,t[2]+v.z);cam.lookAt(t[0],t[1],t[2])};
 const pick=(e,o)=>{const r=R.domElement.getBoundingClientRect();rc.setFromCamera({x:(e.clientX-r.left)/r.width*2-1,y:-((e.clientY-r.top)/r.height)*2+1},cam);return rc.intersectObjects(o,false)[0]};
@@ -48,20 +49,25 @@ let peer=null,dc=null,botT=0;
 const rnd1=a=>a[Math.floor(Math.random()*a.length)],d6=()=>1+Math.floor(Math.random()*6);
 const playBot=(id,ov)=>{botT=0;launch(id,{mode:'cpu',name:'Bot',host:true,ov})};
 const pj=()=>window.Peer?Promise.resolve():new Promise((ok,no)=>{const s=document.createElement('script');s.src='https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js';s.onload=ok;s.onerror=no;document.head.append(s)});
+const partner=c=>directOK()&&P&&P.mode=='pvp'&&c.peer==='hb-'+P.to;
 function wire(c){
+  if(!partner(c)){c.on('open',()=>c.close());return}
   c.on('open',()=>{dc=c});
-  c.on('data',d=>{try{dispatch(JSON.parse(String(d).slice(TAG.length)),P&&P.name)}catch(e){}});
+  c.on('data',d=>{if(!partner(c))return;try{dispatch(JSON.parse(String(d).slice(TAG.length)),P.name)}catch(e){}});
   c.on('close',()=>{if(dc===c)dc=null});
   c.on('error',()=>{if(dc===c)dc=null})}
+function dropDirect(){if(dc)dc.close();dc=null;if(peer)peer.destroy();peer=null}
 async function fast(){
   three().catch(()=>{});
+  if(!directOK())return dropDirect();
   try{await pj();
-    if(!peer||peer.destroyed){peer=new Peer('hb-'+S.id);peer.on('connection',wire);peer.on('error',()=>{});peer.on('disconnected',()=>{try{peer.reconnect()}catch(e){}})}
+    if(directOK()&&(!peer||peer.destroyed)){peer=new Peer('hb-'+S.id);peer.on('connection',wire);peer.on('error',()=>{});peer.on('disconnected',()=>{try{peer.reconnect()}catch(e){}})}
   }catch(e){}}
 async function link(){
-  await fast();if(!peer)return;let n=0;
-  const go=()=>{if((dc&&dc.open)||!P||P.mode!='pvp')return;wire(peer.connect('hb-'+P.to,{reliable:true}));if(++n<8)setTimeout(go,1500)};
+  await fast();if(!directOK()||!peer)return;let n=0;
+  const go=()=>{if((dc&&dc.open)||!directOK()||!peer||!P||P.mode!='pvp')return;wire(peer.connect('hb-'+P.to,{reliable:true}));if(++n<8)setTimeout(go,1500)};
   if(peer.open)go();else peer.once('open',go)}
+window.gameDirectOff=()=>{if(!directOK())dropDirect()};
 /* ---------- renderer ---------- */
 function size(){if(!R)return;const s=g$('gst'),w=s.clientWidth||1,h=s.clientHeight||1;R.setSize(w,h,false);cam.aspect=w/h;cam.updateProjectionMatrix();cur&&cur.fit&&cur.fit()}
 function loop(){raf=requestAnimationFrame(loop);const dt=Math.min(.05,clock.getDelta());T+=dt;
@@ -641,7 +647,7 @@ GAMES.air=()=>{
         b.x+=clamp(clamp(tx1,-2.55,2.55)-b.x,-step,step);b.z+=clamp(clamp(tz,-4.55,-.45)-b.z,-step,step)}
       pads.forEach((m,i)=>{const o=old[i];if(dt){o.vx=clamp((m.position.x-o.x)/dt,-12,12);o.vz=clamp((m.position.z-o.z)/dt,-12,12)}o.x=m.position.x;o.z=m.position.z});
       const cpu=P.mode=='cpu',live=cpu||(dc&&dc.open&&T-seen<1);
-      tell(!cpu&&!(dc&&dc.open)?'Connecting direct link… this game needs it':!live?'Waiting for '+P.name+'…':'You '+s[me]+'  ·  '+P.name+' '+s[1-me]);
+            tell(!cpu&&!directOK()?'Turn on public calls in the 🎨 menu (both players), then invite again':!cpu&&!(dc&&dc.open)?'Connecting direct link… this game needs it':!live?'Waiting for '+P.name+'…':'You '+s[me]+'  ·  '+P.name+' '+s[1-me]);
       if(!me&&live&&!won()){if(hold>0)hold-=dt;else for(let i=0;i<4&&hold<=0;i++)physics(dt/4)}
       else if(me&&live&&hold<=0){puck.position.x=clamp(puck.position.x+vx*dt,-2.7,2.7);puck.position.z+=vz*dt}
       if(dc&&dc.open&&T-sent>.03){sent=T;const a=pads[me].position,p=puck.position;
